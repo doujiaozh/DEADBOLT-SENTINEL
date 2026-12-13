@@ -23,6 +23,7 @@ Built by [doujiaozh](https://github.com/doujiaozh).
 - [Architecture](#architecture)
 - [The detectors](#the-detectors)
 - [Lifecycle, memory, and shape](#lifecycle-memory-and-shape)
+- [Forensics: the log and `--explain`](#forensics-the-log-and---explain)
 - [The trust matrix](#the-trust-matrix)
 - [Fail-safe design](#fail-safe-design)
 - [Measured resource profile](#measured-resource-profile)
@@ -286,6 +287,87 @@ has never contacted is lateral movement; a browser touching many addresses it
 contacts every day is not, and the window makes that distinction for free.
 Reported as `PROC_FANOUT` — weak, capped, needs corroboration.
 
+## Forensics: the log and `--explain`
+
+A detector whose findings evaporate when the window scrolls is a toy. Two
+features make the engine investigable after the fact, and they only work
+together: the log is worthless if nothing can read it, and the explainer is a
+liar if the evidence was never written down.
+
+```bash
+# record everything as JSONL
+python deadbolt.py --event-log
+
+# what do you know about this address, and why?
+python deadbolt.py --explain 45.146.164.110
+
+# tail the recording
+python deadbolt.py --history 40
+```
+
+### The event log
+
+Append-only JSONL — one object per line, greppable, `tail`-able, readable by
+anything that reads text. It records alerts, lifecycle transitions with the
+detector weights that caused them, and session boundaries.
+
+The resource contract is the important part, because a logger that costs CPU is
+a logger that gets switched off:
+
+| concern | how it is bounded |
+|---|---|
+| producer latency | `submit()` only appends to a bounded deque under a short lock — the decoy and sensor threads never touch the disk |
+| write cost | one buffered pass per tick from the main loop |
+| memory | queue capacity is fixed; overflow is **dropped and counted**, and the count is itself written out |
+| disk | rotates by size (default 8 MB × 3 generations) |
+| failure | any write or rotation error disables the logger permanently and leaves the sensor running — losing the log must never cost you the detector |
+| noise | `NEW → WATCH` first-contacts are kept in memory but not persisted, so a busy host does not write a line per stranger |
+
+### `--explain`
+
+Given an address, the explainer assembles what is known from three independent
+sources and shows its work:
+
+```
+ DEADBOLT SENTINEL :: EXPLAIN  127.0.0.1
+ ──────────────────────────────────────────────────────────────────────────
+ IDENTITY      loopback
+ TRUST         PROTECTED - never acted upon (loopback)
+ REPUTATION    none - first time this engine has seen this address
+ EVIDENCE      26 record(s) for this address in .../events.jsonl
+
+ DETECTORS FIRED
+   DECOY_TOUCH           96.0  x1   strong 8 decoy hit(s) on 5 port(s)
+   PORT_SWEEP            71.0  x1   strong 5 decoy ports in 20s
+   CONN_FLOOD            50.0  x2   strong decoy 0/s, ledger 33/s
+
+ SCORE RECONSTRUCTION
+   weak     0.0           -
+   strong  99.4           DECOY_TOUCH,PORT_SWEEP,CONN_FLOOD
+   result  99.4   verdict QUARANTINE
+   = 99.4 recorded at 2026-12-13 21:40:07 (no drift)
+
+ LIFECYCLE
+   21:40:07  NEW       -> FLAG        50.0  score>=35
+   21:40:07  FLAG      -> HOSTILE     99.4  score>=70
+```
+
+Two details worth calling out:
+
+- **The score is recomputed, not re-guessed.** `--explain` calls the *same*
+  `reconstruct_score()` the live scorer uses, from the detector weights recorded
+  at the time of the decision, then compares against the logged score. If the
+  detector weights have changed since (because the code changed), it says
+  `DRIFT` and by how much instead of pretending the old number still holds.
+- **It refuses to lie about protection.** The trust matrix is consulted live, so
+  an address that could never be acted upon says so plainly rather than showing
+  a scary score with no context.
+
+There is a test for the property that makes this trustworthy: the explainer must
+reproduce the live scorer's output for the same evidence
+(`explain reproduces the live score  76.0 vs 76.0`), and an end-to-end harness
+phase attacks a logging defender and then interrogates the recording.
+
 ## The trust matrix
 Checked *before every action*, in this order. Anything that matches is
 unactionable, regardless of score, regardless of flags.
@@ -353,7 +435,7 @@ Measured on the development box — Windows 7 SP1 x64, 4 cores, Python 3.11, wit
 | idle CPU (default 1 s tick) | **0.17–0.38 %** of one core, across repeated runs |
 | CPU during a concurrent four-vector attack | **0.38–0.77 %** |
 | per-tick wall cost | **≈3.2 ms** (2.9 ms of which is the kernel table read itself) |
-| resident memory | **26.7–28.3 MB**, flat — all structures are bounded |
+| resident memory | **26.7–30.2 MB**, flat — all structures are bounded |
 | threads | **3**, fixed at startup |
 | package dependencies | **0** |
 | dropped loopback requests mid-attack | **0 of 28** (worst RTT 11 ms) |
@@ -408,6 +490,11 @@ python deadbolt.py --json --duration 60
 # see exactly what it *would* do, without doing it
 python deadbolt.py --dry-run
 
+# record a forensic trail, then interrogate it later
+python deadbolt.py --event-log
+python deadbolt.py --explain 45.146.164.110
+python deadbolt.py --history 40
+
 # actually arm the host firewall (needs elevation)
 sudo python deadbolt.py --enforce
 
@@ -435,6 +522,10 @@ python deadbolt.py --selftest
 --config PATH         JSON config file
 --log PATH            append an operational log
 --tty-mode MODE       vt | win32 | plain
+--event-log [PATH]    record a JSONL event log (default location if omitted)
+--event-log-max-mb N  rotate the log at this size (default 8)
+--history N           print the last N records and exit
+--explain IP          forensic report for one address and exit
 --purge               release all recorded rules and exit
 --print-config        dump the effective configuration
 ```

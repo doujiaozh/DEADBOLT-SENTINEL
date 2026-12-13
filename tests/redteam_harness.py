@@ -332,7 +332,7 @@ def attack_egress(sink_port, attempts=5, hold=0.8):
 # --------------------------------------------------------------------------- #
 
 
-def spawn_defender(name, decoy_ports, duration, backend="stub", tick=0.5):
+def spawn_defender(name, decoy_ports, duration, backend="stub", tick=0.5, extra=None):
     report_path = os.path.join(TMP, "%s-report.json" % name)
     log_path = os.path.join(TMP, "%s-defender.log" % name)
     out_path = os.path.join(TMP, "%s-stdout.log" % name)
@@ -350,6 +350,8 @@ def spawn_defender(name, decoy_ports, duration, backend="stub", tick=0.5):
             "--config", cfg_path,
             "--backend", backend,
             "--log", log_path]
+    if extra:
+        argv.extend(extra)
     out_handle = open(out_path, "wb")
     proc = subprocess.Popen(argv, stdout=out_handle, stderr=subprocess.STDOUT,
                             cwd=ROOT)
@@ -474,8 +476,72 @@ def run_isolated(name, decoy_ports, attack, expected_codes, expected_payloads,
     return passed, payload
 
 
+def run_defender_cli(args, timeout=90):
+    """Invoke the defender's read-only CLI and return its stdout as text."""
+    try:
+        proc = subprocess.run([PY, DEFENDER] + list(args), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=timeout, cwd=ROOT)
+        return (proc.stdout or b"").decode("utf-8", "replace"), \
+               (proc.stderr or b"").decode("utf-8", "replace"), proc.returncode
+    except Exception as exc:
+        return "", str(exc), -1
+
+
+def forensics_phase():
+    """
+    Record a real attack, then interrogate the recording.
+
+    This is the integration test that matters for the two new features: a log
+    nobody can explain is a write-only artefact, and an explainer with nothing
+    to explain is a lie. So: attack a live defender that is logging, then ask it
+    what it thinks about the attacker using only the recorded evidence.
+    """
+    results = []
+    ports = free_port(5)
+    log_path = os.path.join(TMP, "events-forensics.jsonl")
+    for suffix in ("", ".1", ".2"):
+        if os.path.exists(log_path + suffix):
+            os.remove(log_path + suffix)
+
+    proc = spawn_defender("forensics", ports, 12.0, extra=["--event-log", log_path])
+    wait_for_decoys(ports, timeout=10.0)
+    note("defender logging to %s" % log_path)
+    attack_sweep(ports)
+    attack_exploit(ports[3])
+    code, payload = finish_defender(proc, timeout=45)
+
+    results.append(verdict(code == 0, "forensic run exits clean", "rc=%s" % code))
+    logged = os.path.isfile(log_path)
+    size = os.path.getsize(log_path) if logged else 0
+    results.append(verdict(logged and size > 200, "event log written to disk",
+                           "%d bytes" % size))
+
+    explain, errors, rc = run_defender_cli(["--explain", "127.0.0.1",
+                                            "--event-log", log_path])
+    head_line = [line for line in explain.splitlines() if "EXPLAIN" in line]
+    results.append(verdict(rc == 0 and bool(head_line), "explain runs on the log",
+                           head_line[0].strip()[:52] if head_line else errors[:52]))
+    results.append(verdict("DETECTORS FIRED" in explain,
+                           "explain attributes the detectors",
+                           ",".join(sorted({r["code"] for r in
+                                            (payload or {}).get("sensor", {})
+                                            .get("peers_detail", [{}])[0].get("reasons", [])}))))
+    results.append(verdict("PROTECTED" in explain,
+                           "explain reports the trust veto for loopback"))
+    reconciled = "no drift" in explain
+    results.append(verdict(reconciled, "explain reconciles its own arithmetic",
+                           "recomputed score matches the logged one"
+                           if reconciled else "no 'no drift' marker in output"))
+
+    history, _errors, hrc = run_defender_cli(["--history", "8",
+                                              "--event-log", log_path])
+    results.append(verdict(hrc == 0 and len(history.strip().splitlines()) >= 3,
+                           "history tails the log",
+                           "%d line(s)" % len(history.strip().splitlines())))
+    return all(results)
+
+
 def containment_drill():
-    """Exercise the enforcement path in-process, with zero OS side effects."""
     sys.path.insert(0, ROOT)
     import deadbolt as db
 
@@ -660,6 +726,10 @@ def main(argv=None):
     # -- containment drill -------------------------------------------------- #
     head("6. containment drill - enforcement, journal, TTL and rollback")
     results.append(containment_drill())
+
+    # -- forensics ---------------------------------------------------------- #
+    head("7. forensics - event log persistence and the explainer")
+    results.append(forensics_phase())
 
     # -- the storm ---------------------------------------------------------- #
     storm_summary = None

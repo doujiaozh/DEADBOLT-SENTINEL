@@ -832,6 +832,7 @@ class Feed(object):
         # *lossy*: under load, early events are evicted before anyone can read
         # them. Anything that needs to survive a storm is counted here instead.
         self.kinds = {}
+        self.on_event = None
 
     def push(self, event):
         with self._lock:
@@ -840,6 +841,12 @@ class Feed(object):
             key = event.severity if event.severity in self.counters else "info"
             self.counters[key] += 1
             self.kinds[event.kind] = self.kinds.get(event.kind, 0) + 1
+        observer = self.on_event
+        if observer is not None:
+            try:
+                observer(event)
+            except Exception:
+                self.on_event = None
 
     def recent(self, n=12):
         with self._lock:
@@ -924,6 +931,235 @@ def classify_payload(data):
     if not labels:
         labels.append("stray_bytes")
     return labels
+
+
+class EventLog(object):
+    """
+    Append-only JSONL record of everything the engine decided and why.
+
+    A security tool whose findings evaporate when the window scrolls is a toy.
+    This is the durable memory: one JSON object per line, greppable, tail-able,
+    and readable by anything that can read text.
+
+    Resource contract, because a logger that costs CPU is a logger that gets
+    switched off:
+
+      * `submit()` only appends to a bounded deque under a short lock. It never
+        touches the disk, so the decoy thread and the sensor thread never block
+        on I/O.
+      * `flush()` runs once per tick from the main loop and writes the batch in
+        a single buffered pass.
+      * the queue is bounded, so a flood cannot grow memory without limit. What
+        it *can* do is outrun the flusher; when that happens records are dropped
+        and counted, and the count itself is written out.
+      * the file rotates by size with a fixed number of generations, so disk
+        usage is capped by construction rather than by hope.
+      * every failure path disables the logger and leaves the sensor running.
+        Losing the log must never cost you the detector.
+    """
+
+    SCHEMA = 1
+
+    def __init__(self, path, max_bytes=8 * 1024 * 1024, max_files=3,
+                 capacity=4096, log=None):
+        self.path = path
+        self.max_bytes = max(64 * 1024, int(max_bytes))
+        self.max_files = max(1, int(max_files))
+        self.log = log or (lambda message, level="info": None)
+        self._queue = deque(maxlen=int(capacity))
+        self._lock = threading.Lock()
+        self._handle = None
+        self._size = 0
+        self.records = 0
+        self.suppressed = 0
+        self.rotations = 0
+        self.failed = False
+        self._known_size()
+
+    def _known_size(self):
+        try:
+            self._size = os.path.getsize(self.path) if os.path.isfile(self.path) else 0
+        except Exception:
+            self._size = 0
+
+    def _open(self):
+        if self._handle is not None:
+            return self._handle
+        directory = os.path.dirname(os.path.abspath(self.path))
+        if directory and not os.path.isdir(directory):
+            os.makedirs(directory)
+        self._handle = open(self.path, "a", encoding="utf-8", errors="replace")
+        return self._handle
+
+    # -- producers (never block, never raise) ------------------------------ #
+    def submit(self, event):
+        return self.record(event.as_dict())
+
+    def record(self, payload):
+        try:
+            # Canonicalise the address field. Feed events carry it as "peer"
+            # while engine records use "ip"; a log where half the lines cannot
+            # be found by address is a log that cannot be investigated.
+            if "ip" not in payload:
+                address = payload.get("peer")
+                if address:
+                    payload["ip"] = address
+            payload.setdefault("schema", self.SCHEMA)
+            line = json.dumps(payload, separators=(",", ":"), default=str)
+        except Exception:
+            return False
+        with self._lock:
+            if len(self._queue) >= self._queue.maxlen:
+                self.suppressed += 1
+                return False
+            self._queue.append(line)
+            return True
+
+    # -- consumer (called once per tick) ---------------------------------- #
+    def flush(self):
+        if self.failed:
+            return 0
+        with self._lock:
+            batch = list(self._queue)
+            self._queue.clear()
+            suppressed = self.suppressed
+            self.suppressed = 0
+        if suppressed:
+            batch.append(json.dumps({"schema": self.SCHEMA, "t": round(time.time(), 3),
+                                     "kind": "log_suppressed", "dropped": suppressed,
+                                     "reason": "queue ceiling"}, separators=(",", ":")))
+        if not batch:
+            return 0
+        try:
+            blob = "\n".join(batch) + "\n"
+            size = len(blob.encode("utf-8", "replace"))
+            if self._size > 0 and self._size + size > self.max_bytes:
+                self._rotate()
+            handle = self._open()
+            handle.write(blob)
+            handle.flush()
+            self._size += size
+            self.records += len(batch)
+            if self._size > self.max_bytes:
+                # A single batch larger than the budget (a long pause, or a
+                # storm drained all at once). Rotate it out now so the next
+                # batch starts clean instead of piling onto an oversized file.
+                self._rotate()
+            return len(batch)
+        except Exception as exc:
+            self.failed = True
+            self.log("event log disabled after write failure: %s" % exc, "crit")
+            try:
+                if self._handle is not None:
+                    self._handle.close()
+            except Exception:
+                pass
+            self._handle = None
+            return 0
+
+    def _rotate(self):
+        try:
+            if self._handle is not None:
+                self._handle.close()
+                self._handle = None
+            oldest = "%s.%d" % (self.path, self.max_files)
+            if os.path.exists(oldest):
+                os.remove(oldest)
+            for index in range(self.max_files - 1, 0, -1):
+                source = "%s.%d" % (self.path, index)
+                target = "%s.%d" % (self.path, index + 1)
+                if os.path.exists(source):
+                    os.replace(source, target)
+            if os.path.exists(self.path):
+                os.replace(self.path, self.path + ".1")
+            self._size = 0
+            self.rotations += 1
+        except Exception as exc:
+            self.failed = True
+            self.log("event log rotation failed: %s" % exc, "crit")
+
+    def close(self):
+        self.flush()
+        try:
+            if self._handle is not None:
+                self._handle.close()
+        except Exception:
+            pass
+        self._handle = None
+
+    # -- reader ------------------------------------------------------------ #
+    def _paths(self):
+        generations = [self.path]
+        for index in range(1, self.max_files + 1):
+            generations.append("%s.%d" % (self.path, index))
+        return [path for path in generations if os.path.isfile(path)]
+
+    def read(self, limit=200, ip=None, kinds=None, since=None):
+        """
+        Newest-first records, optionally filtered.
+
+        Reads the current generation first and only widens to rotated files if
+        the caller still needs more, so a routine tail stays cheap.
+        """
+        found = []
+        budget = max(1, int(limit))
+        for path in self._paths():
+            scanned = self._scan_lines(path, budget * 4 + 64)
+            for line in reversed(scanned):
+                try:
+                    item = json.loads(line)
+                except Exception:
+                    continue
+                if ip and item.get("ip") != ip:
+                    continue
+                if kinds and item.get("kind") not in kinds:
+                    continue
+                if since is not None and float(item.get("t", 0)) < since:
+                    continue
+                found.append(item)
+                if len(found) >= budget:
+                    return found
+            if found:
+                break
+        return found
+
+    @staticmethod
+    def _scan_lines(path, cap):
+        """
+        Return up to `cap` trailing lines of `path`, in file (oldest-first) order.
+
+        Walks the file backwards a block at a time so tailing a multi-megabyte
+        log costs a few reads instead of the whole file.
+        """
+        try:
+            with open(path, "rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                position = handle.tell()
+                block = 8192
+                buffer = b""
+                lines = []
+                while position > 0 and len(lines) < cap:
+                    step = min(block, position)
+                    position -= step
+                    handle.seek(position)
+                    buffer = handle.read(step) + buffer
+                    parts = buffer.split(b"\n")
+                    buffer = parts[0]
+                    lines = [part for part in parts[1:] if part.strip()] + lines
+                if buffer.strip():
+                    lines.insert(0, buffer)
+                return [line.decode("utf-8", "replace") for line in lines[-cap:]]
+        except Exception:
+            return []
+
+    def stats(self):
+        with self._lock:
+            pending = len(self._queue)
+        return {"path": self.path, "enabled": not self.failed,
+                "records": self.records, "pending": pending,
+                "suppressed": self.suppressed, "rotations": self.rotations,
+                "bytes": self._size, "max_bytes": self.max_bytes,
+                "max_files": self.max_files}
 
 
 class Honeypot(object):
@@ -1211,6 +1447,8 @@ DEFAULT_CONFIG = {
     "allow_private_peers": False,
     "allowlist": [],
     "remember_peers": True,
+    "event_log": None,
+    "event_log_max_mb": 8,
     "enforcement": {
         "mode": "observe",          # observe | simulate | stub | netsh | iptables | pfctl
         "ttl_seconds": 600,
@@ -1657,6 +1895,50 @@ WEAK_CODES = frozenset({
 WEAK_CAP = 40.0
 
 
+def reconstruct_score(findings):
+    """
+    Single source of truth for the aggregation.
+
+    Both the live scorer and `--explain` call this, so an explanation read off a
+    log three days old is computed by exactly the same arithmetic that produced
+    the log entry in the first place. Two implementations of one formula is how
+    forensic tools start lying to their operators.
+
+    `findings` is any iterable of mappings carrying "code" and "weight".
+    """
+    weak_survival = 1.0
+    strong_survival = 1.0
+    weak_total = 0.0
+    strong_total = 0.0
+    weak_codes = []
+    strong_codes = []
+    for finding in findings:
+        code = finding.get("code", "")
+        weight = clamp(float(finding.get("weight", 0.0)), 0.0, 99.0)
+        mass = 1.0 - weight / 100.0
+        if code in WEAK_CODES:
+            weak_survival *= mass
+            weak_total += weight
+            weak_codes.append(code)
+        else:
+            strong_survival *= mass
+            strong_total += weight
+            strong_codes.append(code)
+    weak_score = min(WEAK_CAP, 100.0 * (1.0 - weak_survival))
+    strong_score = 100.0 * (1.0 - strong_survival)
+    score = 100.0 * (1.0 - (1.0 - weak_score / 100.0) * strong_survival)
+    return {
+        "score": round(clamp(score, 0.0, 100.0), 1),
+        "weak_component": round(weak_score, 1),
+        "strong_component": round(strong_score, 1),
+        "weak_capped": (100.0 * (1.0 - weak_survival)) > WEAK_CAP,
+        "weak_codes": weak_codes,
+        "strong_codes": strong_codes,
+        "weak_weight_sum": round(weak_total, 1),
+        "strong_weight_sum": round(strong_total, 1),
+    }
+
+
 class Scorer(object):
     """
     Turns bounded telemetry into a 0-100 risk score.
@@ -1845,8 +2127,7 @@ class Scorer(object):
                      self._detect_egress_port, self._detect_entropic_scan,
                      self._detect_fanout, self._detect_reputation)
         reasons = []
-        weak_survival = 1.0
-        strong_survival = 1.0
+        findings = []
         for detector in detectors:
             try:
                 finding = detector(peer, now)
@@ -1855,20 +2136,15 @@ class Scorer(object):
             if not finding:
                 continue
             code, weight, detail = finding
+            findings.append({"code": code, "weight": weight})
             reasons.append({"code": code, "weight": round(weight, 1), "detail": detail,
                             "class": "weak" if code in WEAK_CODES else "strong"})
             peer.seen_codes[code] = peer.seen_codes.get(code, 0) + 1
             while len(peer.seen_codes) > 24:
                 peer.seen_codes.popitem(last=False)
-            mass = 1.0 - clamp(weight, 0.0, 99.0) / 100.0
-            if code in WEAK_CODES:
-                weak_survival *= mass
-            else:
-                strong_survival *= mass
 
-        weak_score = min(WEAK_CAP, 100.0 * (1.0 - weak_survival))
-        survival = (1.0 - weak_score / 100.0) * strong_survival
-        raw = 100.0 * (1.0 - survival)
+        tally = reconstruct_score(findings)
+        raw = tally["score"]
 
         # Idle decay: hostility is a behaviour, not a brand. Stop attacking and
         # the score bleeds off, which is what keeps this from becoming a
@@ -3041,6 +3317,20 @@ class Engine(object):
         self.panic_file = os.path.join(state_dir(), "panic.flag")
         self.last_reputation_flush = time.time()
         self.reputation = None
+        self.event_log = None
+        log_path = config.get("event_log")
+        if log_path:
+            self.event_log = EventLog(
+                log_path,
+                max_bytes=int(config.get("event_log_max_mb", 8)) * 1024 * 1024,
+                log=self.log)
+            self.feed.on_event = self.event_log.submit
+            self.event_log.record({
+                "t": round(time.time(), 3), "kind": "session_start",
+                "version": VERSION, "backend": options.backend,
+                "decoy_ports": [] if options.no_decoy else list(config["decoy_ports"]),
+                "pid": os.getpid(), "platform": platform.platform(),
+            })
         if config.get("remember_peers", True):
             self.reputation = ReputationStore(
                 os.path.join(state_dir(), "reputation.json"), log=self.log)
@@ -3129,6 +3419,15 @@ class Engine(object):
 
     def cleanup(self):
         try:
+            if self.event_log is not None:
+                self.event_log.record({
+                    "t": round(time.time(), 3), "kind": "session_end",
+                    "ticks": self.ticks, "errors": self.errors,
+                    "rules_active": len(self.responder.rules)})
+                self.event_log.close()
+        except Exception as exc:
+            self.log("event log close failed: %s" % exc, "warn")
+        try:
             if self.reputation is not None:
                 self.reputation.save()
         except Exception as exc:
@@ -3161,6 +3460,8 @@ class Engine(object):
             self._on_transition(record, previous, state, reason, now)
         self.responder.expire(now)
         self._persist_reputation(now)
+        if self.event_log is not None:
+            self.event_log.flush()
         self.history.append(self.sensor.new_conns)
         self.ticks += 1
         if os.path.exists(self.panic_file):
@@ -3225,6 +3526,17 @@ class Engine(object):
                                  source="engine"))
         self.log("lifecycle %s %s -> %s (%s) score %.1f"
                  % (peer.ip, previous, state, reason, peer.score), "notice")
+        if self.event_log is not None and (state != "WATCH" or previous == "COOLING"):
+            self.event_log.record({
+                "t": round(now, 3), "kind": "transition", "ip": peer.ip,
+                "from": previous, "to": state, "why": reason,
+                "score": peer.score, "verdict": peer.verdict,
+                "reasons": peer.reasons,
+                "reputation": peer.reputation, "fanout": peer.fanout,
+                "processes": list(peer.names.keys())[:4],
+                "trail": [{"t": t, "from": a, "to": b, "why": c}
+                          for t, a, b, c in peer.lifecycle.trail],
+            })
 
     # -- report ----------------------------------------------------------- #
     def report(self):
@@ -3598,12 +3910,383 @@ def selftest():
     check("evidence plus a prior can convict", strong.verdict == "QUARANTINE",
           "score %.1f" % strong.score)
 
+    # 14. event log: round-trip, filtering, bounded queue, rotation
+    log_path = os.path.join(state_dir(), "selftest-events.jsonl")
+    for suffix in ("", ".1", ".2", ".3"):
+        if os.path.isfile(log_path + suffix):
+            os.remove(log_path + suffix)
+    elog = EventLog(log_path)
+    for index in range(3):
+        elog.submit(Event("TEST_KIND", "warn", peer="198.51.100.9",
+                          detail="record %d" % index))
+    written = elog.flush()
+    back = elog.read(limit=10)
+    check("event log round-trips records", written == 3 and len(back) == 3,
+          "%d written, %d read" % (written, len(back)))
+    check("event log preserves fields",
+          bool(back) and back[0].get("ip") == "198.51.100.9"
+          and back[0].get("kind") == "TEST_KIND")
+    check("event log indexes by address",
+          len(elog.read(limit=10, ip="198.51.100.9")) == 3
+          and len(elog.read(limit=10, ip="203.0.113.1")) == 0)
+    ordering = EventLog(os.path.join(state_dir(), "selftest-order.jsonl"))
+    for index in range(5):
+        ordering.record({"kind": "SEQ", "n": index})
+    ordering.flush()
+    newest = ordering.read(limit=2)
+    check("event log returns newest first",
+          [item.get("n") for item in newest] == [4, 3],
+          str([item.get("n") for item in newest]))
+    ordering.close()
+    with open(log_path, "a", encoding="utf-8") as handle:
+        handle.write("{this is not json}\n")
+    check("event log tolerates a corrupt line", len(elog.read(limit=10)) == 3)
+    elog.close()
+
+    bounded = EventLog(os.path.join(state_dir(), "selftest-events2.jsonl"), capacity=4)
+    for index in range(10):
+        bounded.record({"kind": "NOISE", "n": index})
+    suppressed_before = bounded.suppressed
+    flushed = bounded.flush()
+    check("event log drops rather than grows",
+          suppressed_before == 6 and flushed == 5,
+          "%d suppressed, %d flushed" % (suppressed_before, flushed))
+    bounded.close()
+
+    rotating = EventLog(os.path.join(state_dir(), "selftest-rot.jsonl"),
+                        max_bytes=64 * 1024, max_files=2)
+    for index in range(1200):
+        rotating.submit(Event("BULK", "info", peer="203.0.113.5", detail="x" * 60))
+    rotating.flush()
+    rotating.close()
+    check("event log rotates by size",
+          rotating.rotations >= 1 and os.path.isfile(rotating.path + ".1"),
+          "%d rotation(s)" % rotating.rotations)
+
+    # 15. the explainer must use the same arithmetic as the live scorer
+    mixed = Peer("198.51.100.204")
+    mixed.reputation = 30.0
+    mixed.fanout = 40
+    mixed.note_decoy(6379)
+    probe_scorer.evaluate(mixed, time.time())
+    rebuilt = reconstruct_score(mixed.reasons)
+    check("explain reproduces the live score",
+          abs(rebuilt["score"] - mixed.score) < 0.05,
+          "%.1f vs %.1f" % (rebuilt["score"], mixed.score))
+
+    explain_path = os.path.join(state_dir(), "selftest-explain.jsonl")
+    if os.path.isfile(explain_path):
+        os.remove(explain_path)
+    seed = EventLog(explain_path)
+    seed.record({
+        "t": time.time(), "kind": "transition", "ip": "198.51.100.77",
+        "from": "WATCH", "to": "HOSTILE", "why": "score>=70", "score": 97.2,
+        "verdict": "QUARANTINE",
+        "reasons": [
+            {"code": "DECOY_TOUCH", "weight": 96.0, "detail": "decoy", "class": "strong"},
+            {"code": "PRIOR_OFFENCE", "weight": 30.0, "detail": "prior", "class": "weak"},
+        ]})
+    seed.flush()
+    seed.close()
+    plain_cfg = merge_config(DEFAULT_CONFIG, {})
+    report = build_explanation("198.51.100.77", plain_cfg, log_path=explain_path,
+                               with_live=False, resolve_network=False)
+    check("explain finds the evidence", report["log"]["records"] >= 1,
+          "%d record(s)" % report["log"]["records"])
+    check("explain reconstructs the score",
+          bool(report["score"]) and abs(report["score"]["score"] - 97.2) < 0.2,
+          "%.1f" % (report["score"]["score"] if report["score"] else -1.0))
+    check("explain reports zero drift on a clean log",
+          bool(report["score"]) and report["score"]["drift"] == 0.0)
+    check("explain attributes the detectors", "DECOY_TOUCH" in report["detectors"])
+    loop_report = build_explanation("127.0.0.1", plain_cfg, log_path=explain_path,
+                                    with_live=False, resolve_network=False)
+    check("explain honours the trust matrix",
+          loop_report["trust"]["veto"] == "loopback", str(loop_report["trust"]))
+    bad_report = build_explanation("not-an-ip", plain_cfg, log_path=explain_path,
+                                   with_live=False, resolve_network=False)
+    check("explain rejects a non-address", "error" in bad_report)
+    check("explain renders a report", "EXPLAIN" in format_explanation(report))
+    for suffix in ("", ".1", ".2", ".3"):
+        for base in ("selftest-events.jsonl", "selftest-events2.jsonl",
+                     "selftest-rot.jsonl", "selftest-explain.jsonl",
+                     "selftest-order.jsonl"):
+            target = os.path.join(state_dir(), base + suffix)
+            if os.path.isfile(target):
+                try:
+                    os.remove(target)
+                except Exception:
+                    pass
+
     print("")
     if failures[0]:
         print("  %d check(s) failed" % failures[0])
         return 1
     print("  all checks green")
     return 0
+
+
+# --------------------------------------------------------------------------- #
+#  --explain: reconstruct why the engine thinks what it thinks about one address
+# --------------------------------------------------------------------------- #
+
+
+def default_event_log_path():
+    return os.path.join(state_dir(), "events.jsonl")
+
+
+def describe_address(ip):
+    try:
+        parsed = ip_address(ip)
+    except Exception:
+        return None
+    if parsed.is_loopback:
+        return "loopback"
+    if parsed.is_multicast:
+        return "multicast"
+    if parsed.is_link_local:
+        return "link-local"
+    if parsed.is_unspecified or parsed.is_reserved:
+        return "reserved"
+    if parsed.is_private:
+        return "private (RFC1918/ULA)"
+    return "public routable IPv%s" % parsed.version
+
+
+def build_explanation(ip, config, log_path=None, with_live=True, resolve_network=True):
+    """
+    Everything the tool knows about one address, assembled from three sources:
+
+      * the truth matrix  -- would it ever act on this address, and why not
+      * the reputation store -- decaying memory of earlier sessions
+      * the event log     -- what actually happened, when, and on what evidence
+
+    The score is not re-guessed from prose; it is recomputed from the recorded
+    detector weights by the same function the live scorer uses, and the result
+    is compared against the score that was recorded at the time. A mismatch is
+    reported as drift rather than smoothed over.
+    """
+    now = time.time()
+    report = {
+        "ip": ip,
+        "generated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "kind": describe_address(ip),
+    }
+    if report["kind"] is None:
+        report["error"] = "not a valid IP address"
+        return report
+
+    trust = TrustMatrix(config["allowlist"], config["allow_private_peers"],
+                        gateway=default_gateway() if resolve_network else None,
+                        nameservers=dns_servers() if resolve_network else None)
+    veto = trust.why_protected(ip)
+    report["trust"] = {"actionable": veto is None, "veto": veto}
+
+    store = ReputationStore(os.path.join(state_dir(), "reputation.json"),
+                            log=lambda message, level="info": None)
+    store.load()
+    entry = store.entries.get(ip)
+    if entry:
+        report["reputation"] = {
+            "worst": round(entry["worst"], 1),
+            "decayed": round(store.decayed(ip, now), 1),
+            "prior": store.prior(ip, now),
+            "hits": entry["hits"],
+            "last_seen": round(now - entry["seen"], 1),
+        }
+    else:
+        report["reputation"] = None
+
+    records = []
+    if log_path and os.path.isfile(log_path):
+        log = EventLog(log_path, log=lambda message, level="info": None)
+        records = log.read(limit=600, ip=ip)
+    report["log"] = {
+        "path": log_path,
+        "exists": bool(log_path and os.path.isfile(log_path)),
+        "records": len(records),
+    }
+
+    transitions = [r for r in records if r.get("kind") == "transition"]
+    transitions.sort(key=lambda r: float(r.get("t", 0)))
+    report["transitions"] = [
+        {"t": item.get("t"), "from": item.get("from"), "to": item.get("to"),
+         "why": item.get("why"), "score": item.get("score")}
+        for item in transitions[-10:]
+    ]
+
+    detectors = {}
+    for item in records:
+        if item.get("kind") != "transition":
+            continue
+        for reason in item.get("reasons", []):
+            code = reason.get("code")
+            if not code:
+                continue
+            slot = detectors.setdefault(code, {"count": 0, "weight": 0.0,
+                                               "detail": "", "class": reason.get("class", "")})
+            slot["count"] += 1
+            slot["weight"] = max(slot["weight"], float(reason.get("weight", 0.0)))
+            slot["detail"] = reason.get("detail", slot["detail"])
+    report["detectors"] = detectors
+
+    scored = [item for item in reversed(transitions) if item.get("reasons")]
+    if scored:
+        latest = scored[0]
+        tally = reconstruct_score(latest["reasons"])
+        recorded = latest.get("score")
+        report["score"] = tally
+        report["score"]["recorded"] = recorded
+        report["score"]["verdict"] = latest.get("verdict")
+        report["score"]["at"] = latest.get("t")
+        report["score"]["drift"] = (None if recorded is None
+                                    else round(float(recorded) - tally["score"], 1))
+    else:
+        report["score"] = None
+
+    if with_live:
+        try:
+            reader = NetTableReader()
+            namer = ProcessNamer()
+            rows = [conn for conn in reader.snapshot(force=True)
+                    if conn.remote_ip == ip or conn.local_ip == ip]
+        except Exception:
+            rows = []
+        active, listeners = [], []
+        for conn in rows:
+            entry = {
+                "state": conn.state, "local": "%s:%d" % (conn.local_ip, conn.local_port),
+                "remote": "%s:%d" % (conn.remote_ip, conn.remote_port),
+                "pid": conn.pid, "process": namer.name(conn.pid) if conn.pid else "",
+            }
+            (listeners if conn.state == "LISTEN" else active).append(entry)
+        report["live"] = active[:16]
+        report["live_listeners"] = {"count": len(listeners), "sample": listeners[:4]}
+    return report
+
+
+def format_explanation(report, width=74):
+    out = []
+    rule = "─" * width
+    out.append("")
+    out.append(" DEADBOLT SENTINEL :: EXPLAIN  %s" % report.get("ip", ""))
+    out.append(" " + rule)
+    if report.get("error"):
+        out.append(" %s" % report["error"])
+        out.append("")
+        return "\n".join(out)
+
+    out.append(" %-13s %s" % ("IDENTITY", report.get("kind", "unknown")))
+    trust = report.get("trust", {})
+    if trust.get("actionable"):
+        out.append(" %-13s actionable (no structural veto)" % "TRUST")
+    else:
+        out.append(" %-13s PROTECTED - never acted upon (%s)" % ("TRUST", trust.get("veto")))
+
+    rep = report.get("reputation")
+    if rep:
+        out.append(" %-13s worst %.1f, decayed %.1f, prior +%.1f, %d sighting(s), last %.0fs ago"
+                   % ("REPUTATION", rep["worst"], rep["decayed"], rep["prior"],
+                      rep["hits"], rep["last_seen"]))
+    else:
+        out.append(" %-13s none - first time this engine has seen this address" % "REPUTATION")
+
+    log = report.get("log", {})
+    if not log.get("exists"):
+        out.append(" %-13s no log at %s" % ("EVIDENCE", log.get("path")))
+    else:
+        out.append(" %-13s %d record(s) for this address in %s"
+                   % ("EVIDENCE", log.get("records", 0), log.get("path")))
+
+    detectors = report.get("detectors") or {}
+    if detectors:
+        out.append("")
+        out.append(" DETECTORS FIRED")
+        for code in sorted(detectors, key=lambda c: -detectors[c]["weight"]):
+            slot = detectors[code]
+            out.append("   %-20s %5.1f  x%-3d %-6s %s"
+                       % (code, slot["weight"], slot["count"],
+                          slot["class"][:6], slot["detail"][:38]))
+
+    score = report.get("score")
+    if score:
+        out.append("")
+        out.append(" SCORE RECONSTRUCTION")
+        out.append("   weak   %5.1f %s  %s"
+                   % (score["weak_component"],
+                      "(capped)" if score["weak_capped"] else "        ",
+                      ",".join(score["weak_codes"]) or "-"))
+        out.append("   strong %5.1f           %s"
+                   % (score.get("strong_component", 0.0),
+                      ",".join(score["strong_codes"]) or "-"))
+        out.append("   result %5.1f   verdict %s" %
+                   (score["score"], score.get("verdict") or "-"))
+        drift = score.get("drift")
+        recorded_at = float(score.get("at") or 0)
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(recorded_at)) \
+            if recorded_at else "unknown time"
+        if drift is None:
+            out.append("   logged score unavailable for comparison")
+        elif abs(drift) < 0.15:
+            out.append("   = %.1f recorded at %s (no drift)" % (float(score.get("recorded") or 0), when))
+        else:
+            out.append("   DRIFT %+0.1f vs %.1f recorded at %s - detector weights changed since"
+                       % (drift, float(score.get("recorded") or 0), when))
+    else:
+        out.append("")
+        out.append(" SCORE RECONSTRUCTION")
+        out.append("   no scored decision recorded for this address")
+
+    transitions = report.get("transitions") or []
+    if transitions:
+        out.append("")
+        out.append(" LIFECYCLE")
+        for item in transitions[-6:]:
+            stamp = time.strftime("%H:%M:%S", time.localtime(float(item.get("t") or 0)))
+            out.append("   %s  %-9s -> %-9s  %5.1f  %s"
+                       % (stamp, item.get("from"), item.get("to"),
+                          float(item.get("score") or 0), item.get("why")))
+
+    live = report.get("live")
+    listeners = report.get("live_listeners") or {}
+    if live:
+        out.append("")
+        out.append(" LIVE CONNECTIONS")
+        for conn in live[:10]:
+            who = conn["process"] or "-"
+            out.append("   %-10s %-22s -> %-22s %s"
+                       % (conn["state"], conn["local"], conn["remote"], who[:18]))
+    elif live is not None:
+        out.append("")
+        out.append(" LIVE CONNECTIONS")
+        out.append("   no active connection right now")
+    if listeners.get("count"):
+        out.append("   %d listening socket(s) on this address%s"
+                   % (listeners["count"],
+                      "" if not live else " (hidden here to keep the view useful)"))
+
+    out.append(" " + rule)
+    out.append("")
+    return "\n".join(out)
+
+
+def show_history(count, log_path):
+    if not log_path or not os.path.isfile(log_path):
+        return "no event log at %s\nrun with --event-log to start recording" % log_path
+    log = EventLog(log_path, log=lambda message, level="info": None)
+    records = log.read(limit=count)
+    if not records:
+        return "event log at %s is empty" % log_path
+    lines = []
+    for item in reversed(records):
+        stamp = time.strftime("%H:%M:%S", time.localtime(float(item.get("t") or 0)))
+        kind = str(item.get("kind", "?"))[:18]
+        peer = str(item.get("ip", ""))[:16]
+        detail = str(item.get("why") or item.get("detail") or "")
+        if item.get("kind") == "transition":
+            detail = "%s -> %s  %s" % (item.get("from"), item.get("to"), detail)
+        lines.append("%s  %-18s %-16s %s" % (stamp, kind, peer, detail[:44]))
+    return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------- #
@@ -3647,6 +4330,14 @@ def build_parser():
     parser.add_argument("--tty-mode", default=None, choices=["vt", "win32", "plain"],
                         help="force a terminal backend")
     parser.add_argument("--selftest", action="store_true", help="run internal checks and exit")
+    parser.add_argument("--event-log", nargs="?", const="", default=None, metavar="PATH",
+                        help="record a JSONL event log (default location if PATH omitted)")
+    parser.add_argument("--event-log-max-mb", type=float, default=None, metavar="MB",
+                        help="rotate the event log at this size (default 8)")
+    parser.add_argument("--history", type=int, default=None, metavar="N",
+                        help="print the last N records from the event log and exit")
+    parser.add_argument("--explain", default=None, metavar="IP",
+                        help="forensic report for one address and exit")
     parser.add_argument("--print-config", action="store_true", help="dump effective config")
     parser.add_argument("--purge", action="store_true",
                         help="release every rule this tool has ever applied, then exit")
@@ -3695,6 +4386,21 @@ def main(argv=None):
     config["allow_private_peers"] = bool(options.allow_private)
     config["allowlist"] = sorted(set(config["allowlist"]) | set(options.allow))
     options.backend = resolve_backend(options)
+
+    if options.event_log is not None:
+        config["event_log"] = options.event_log or default_event_log_path()
+    if options.event_log_max_mb:
+        config["event_log_max_mb"] = max(1.0, float(options.event_log_max_mb))
+    event_log_path = config.get("event_log") or default_event_log_path()
+
+    if options.explain is not None:
+        report = build_explanation(options.explain, config, log_path=event_log_path)
+        sys.stdout.write(format_explanation(report))
+        return 0 if not report.get("error") else 2
+
+    if options.history is not None:
+        sys.stdout.write(show_history(max(1, options.history), event_log_path) + "\n")
+        return 0
 
     if options.print_config:
         print(json.dumps({"config": config, "backend": options.backend}, indent=2))

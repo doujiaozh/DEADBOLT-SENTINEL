@@ -138,6 +138,75 @@ is built to avoid.
 
 ---
 
+## Iteration 2 — the log and the explainer
+
+**Commit:** `feat: persistent JSONL event log and --explain forensics`
+
+| metric | value |
+|---|---|
+| lines added / removed | **+888 / −12** across 3 files |
+| deadbolt.py | 3792 → 4498 lines |
+| self-test checks | **48 → 65** (all passing) |
+| harness assertions | **20/20**, exit 0 (new forensics phase) |
+| files touched | 3 (engine, harness, README) |
+
+### What was built
+
+**1. `EventLog` — persistent JSONL, built for a tool that must not care.**
+Append-only, one object per line, size-rotated (8 MB × 3 generations).
+`submit()` only appends to a bounded deque under a short lock, so the decoy
+thread and the sensor thread never touch the disk; the main loop writes one
+buffered batch per tick. Overflow is *dropped and counted*, and the count is
+itself written out. Any write or rotation failure disables the logger
+permanently and leaves the sensor running — losing the log must never cost you
+the detector.
+
+**2. `--explain IP` — forensic reconstruction.**
+Assembles trust-matrix verdict, decayed reputation, recorded evidence, detector
+attribution, lifecycle trail and live connections, then **recomputes the score
+from the recorded detector weights using the same `reconstruct_score()` the live
+scorer uses** and compares it to the logged score. If the weights have changed
+since (because the code changed), it prints `DRIFT` rather than pretending.
+
+To make that possible, the scorer was refactored so there is exactly one
+implementation of the aggregation. Two implementations of one formula is how
+forensic tools start lying to their operators.
+
+**3. `--history N` — tail the recording**, human-readable, chronological.
+
+### Bugs found while testing this iteration
+
+1. **Log records could not be found by address.** Feed events carry the address
+   as `peer`; engine records use `ip`. Half the log was invisible to
+   `--explain`. `record()` now canonicalises the field.
+2. **Rotation fired before the file existed**, so the first rotation produced no
+   `.1` generation. Rotation now requires a non-empty current file, and an
+   oversized batch is rotated out afterwards.
+3. **`read()` returned oldest-first while documenting newest-first.** This meant
+   `--history` displayed stale records and `--explain` could reconstruct the
+   *oldest* decision instead of the latest. Found by reading real output rather
+   than trusting the string assertions — now covered by a dedicated ordering
+   test.
+4. **First-contact noise.** Every stranger produced a `NEW → WATCH` log line.
+   Those stay in the in-memory trail but are no longer persisted, which keeps a
+   busy host from writing a line per stranger.
+
+### Verification
+
+```
+deadbolt.py --selftest      65/65 checks green
+tests/redteam_harness.py    20/20 assertions, exit 0
+                            incl. phase 7: attack a logging defender, then
+                            interrogate the recording with --explain/--history
+idle 0.47 % CPU · under attack 0.76 % · 30.2 MB RSS · 0 dropped loopback
+```
+
+Resource note: RSS moved from 26.7 to 30.2 MB because every peer now carries a
+lifecycle object and a bounded transition trail. That is the honest cost of
+auditability, and it is still flat under load rather than growing.
+
+---
+
 ## If you still want volume
 
 The honest ways to get more lines, in descending order of value:

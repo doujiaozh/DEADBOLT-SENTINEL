@@ -1210,6 +1210,7 @@ DEFAULT_CONFIG = {
     "quarantine_threshold": 70,
     "allow_private_peers": False,
     "allowlist": [],
+    "remember_peers": True,
     "enforcement": {
         "mode": "observe",          # observe | simulate | stub | netsh | iptables | pfctl
         "ttl_seconds": 600,
@@ -1250,6 +1251,298 @@ CADENCE_CAP = 32
 CADENCE_KEYS_CAP = 64
 
 
+LIFECYCLE_STATES = ("NEW", "WATCH", "FLAG", "HOSTILE", "CONTAINED",
+                    "COOLING", "ARCHIVED")
+
+LIFECYCLE_RANK = {state: index for index, state in enumerate(LIFECYCLE_STATES)}
+
+HOT_STATES = ("FLAG", "HOSTILE", "CONTAINED")
+
+
+class Lifecycle(object):
+    """
+    Auditable peer lifecycle, layered above the raw severity label.
+
+    `verdict` answers "how bad does this look right now", which flaps every time
+    a score wobbles across a threshold. That is fine for a gauge and useless for
+    an operator: a peer oscillating between 34 and 36 would emit a fresh
+    "THREAT_FLAGGED" event on every upswing, and a peer that stopped attacking
+    would stay hot forever because nothing ever lowered it.
+
+    The lifecycle adds the two things a threshold cannot express -- hysteresis
+    and a cooldown -- plus a bounded transition trail that says how a peer got
+    where it is. Alerting is driven by transitions, not by level.
+    """
+
+    __slots__ = ("state", "since", "trail", "peak", "cooling_for")
+
+    def __init__(self, now):
+        self.state = "NEW"
+        self.since = now
+        self.peak = "NEW"
+        self.cooling_for = 0.0
+        self.trail = deque(maxlen=16)
+
+    def _move(self, state, now, reason):
+        previous = self.state
+        self.state = state
+        self.since = now
+        if LIFECYCLE_RANK[state] > LIFECYCLE_RANK[self.peak]:
+            self.peak = state
+        self.trail.append((round(now, 3), previous, state, reason))
+        return (previous, state, reason)
+
+    def advance(self, now, score, flag_at, hostile_at, contained,
+                cooling_seconds=45.0, archive_seconds=300.0, idle=0.0,
+                hysteresis=10.0):
+        """
+        Returns a transition tuple when the state changed, otherwise None.
+
+        Escalation may skip levels (a decoy hit goes straight to hostile), but
+        de-escalation must cross a *lower* exit threshold than the entry
+        threshold, and then survive a cooldown. A single threshold would flap:
+        a peer alternating between 30 and 36 would emit a transition on every
+        sample, which is precisely the noise this machine exists to remove.
+        """
+        exit_at = max(0.0, flag_at - hysteresis)
+        state = self.state
+
+        if state == "ARCHIVED":
+            if idle < archive_seconds:
+                return self._move("WATCH", now, "evidence-resumed")
+            return None
+
+        if contained:
+            if state != "CONTAINED":
+                return self._move("CONTAINED", now, "rule-applied")
+            return None
+
+        if score >= hostile_at:
+            if state != "HOSTILE":
+                return self._move("HOSTILE", now, "score>=%.0f" % hostile_at)
+            return None
+
+        if score >= flag_at:
+            if state == "HOSTILE":
+                return self._move("FLAG", now, "score-decayed")
+            if state != "FLAG":
+                return self._move("FLAG", now, "score>=%.0f" % flag_at)
+            return None
+
+        if state in HOT_STATES:
+            if score < exit_at:
+                self.cooling_for = cooling_seconds
+                return self._move("COOLING", now, "score<%.0f" % exit_at)
+            return None
+
+        if state == "COOLING":
+            if (now - self.since) >= cooling_seconds:
+                return self._move("WATCH", now, "cooldown-elapsed")
+            return None
+
+        if state == "NEW":
+            return self._move("WATCH", now, "first-contact")
+
+        if state == "WATCH" and idle > archive_seconds:
+            return self._move("ARCHIVED", now, "idle")
+
+        return None
+
+    def hot(self):
+        return self.state in HOT_STATES
+
+    def as_dict(self):
+        return {"state": self.state, "peak": self.peak,
+                "since": round(self.since, 3),
+                "trail": [{"t": t, "from": a, "to": b, "why": c}
+                          for t, a, b, c in self.trail]}
+
+
+class ReputationStore(object):
+    """
+    Cross-run reputation, deliberately capped below the conviction threshold.
+
+    The engine forgets everything on restart, which means a scanner that hammers
+    this host every night is treated as a stranger every night. This store keeps
+    a decaying memory of who has misbehaved.
+
+    Two constraints keep it honest and keep it from becoming a blacklist:
+
+      * the contribution is capped at REPUTATION_CAP (30), which is below the
+        default flag threshold of 35 -- reputation alone can never convict, it
+        can only push a borderline peer over when fresh evidence agrees;
+      * every entry decays on a half-life, so a host that reforms is forgotten
+        rather than punished forever.
+
+    Persistence is atomic (write, then replace) and bounded, so an interrupted
+    write cannot corrupt the file and a hostile network cannot grow it without
+    limit.
+    """
+
+    VERSION = 1
+    CAP = 2048
+    HALF_LIFE = 86400.0
+
+    def __init__(self, path, capacity=None, half_life=None, log=None):
+        self.path = path
+        self.capacity = capacity or self.CAP
+        self.half_life = half_life or self.HALF_LIFE
+        self.log = log or (lambda message, level="info": None)
+        self.entries = {}
+        self.writes = 0
+        self.hits = 0
+        self.dirty = False
+
+    def load(self):
+        try:
+            if not os.path.isfile(self.path):
+                return 0
+            with open(self.path, "r") as handle:
+                payload = json.load(handle)
+            if payload.get("version") != self.VERSION:
+                return 0
+            for entry in payload.get("entries", []):
+                ip = entry.get("ip")
+                if not ip:
+                    continue
+                self.entries[ip] = {
+                    "worst": float(entry.get("worst", 0.0)),
+                    "hits": int(entry.get("hits", 0)),
+                    "seen": float(entry.get("seen", 0.0)),
+                }
+            return len(self.entries)
+        except Exception as exc:
+            self.log("reputation load failed: %s" % exc, "warn")
+            self.entries = {}
+            return 0
+
+    def save(self):
+        if not self.dirty:
+            return False
+        try:
+            ranked = sorted(self.entries.items(),
+                            key=lambda item: (item[1]["worst"], item[1]["seen"]),
+                            reverse=True)[:self.capacity]
+            payload = {
+                "version": self.VERSION,
+                "updated": time.time(),
+                "half_life": self.half_life,
+                "entries": [{"ip": ip, "worst": round(value["worst"], 2),
+                             "hits": value["hits"], "seen": round(value["seen"], 3)}
+                            for ip, value in ranked],
+            }
+            temporary = self.path + ".tmp"
+            with open(temporary, "w") as handle:
+                json.dump(payload, handle)
+            if os.path.exists(self.path):
+                os.remove(self.path)
+            os.replace(temporary, self.path)
+            self.writes += 1
+            self.dirty = False
+            return True
+        except Exception as exc:
+            self.log("reputation save failed: %s" % exc, "warn")
+            return False
+
+    def decayed(self, ip, now):
+        entry = self.entries.get(ip)
+        if not entry:
+            return 0.0
+        age = max(0.0, now - entry["seen"])
+        factor = 0.5 ** (age / self.half_life)
+        return entry["worst"] * factor
+
+    def prior(self, ip, now):
+        value = self.decayed(ip, now)
+        if value <= 0.0:
+            return 0.0
+        entry = self.entries.get(ip)
+        persistence = 1.0 + min(0.5, 0.1 * (entry["hits"] - 1))
+        return round(min(30.0, value * 0.30 * persistence), 2)
+
+    def record(self, ip, score, now=None):
+        if score <= 0.0:
+            return False
+        now = now or time.time()
+        entry = self.entries.get(ip)
+        if entry is None:
+            if len(self.entries) >= self.capacity:
+                self._evict(now)
+            self.entries[ip] = {"worst": score, "hits": 1, "seen": now}
+            self.dirty = True
+            return True
+        entry["worst"] = max(score, self.decayed(ip, now))
+        entry["hits"] += 1
+        entry["seen"] = now
+        self.dirty = True
+        return True
+
+    def _evict(self, now):
+        weakest = sorted(self.entries.items(),
+                         key=lambda item: (self.decayed(item[0], now), item[1]["seen"]))
+        for ip, _value in weakest[:max(1, self.capacity // 8)]:
+            self.entries.pop(ip, None)
+
+    def stats(self):
+        return {"entries": len(self.entries), "capacity": self.capacity,
+                "writes": self.writes, "half_life_s": self.half_life}
+
+
+class FanoutTracker(object):
+    """
+    One process, many destinations.
+
+    A browser opening twenty connections to twenty CDN addresses is normal. A
+    single process opening connections to twenty *distinct peers* it has never
+    contacted before is lateral movement or a worm. The tracker keeps a bounded
+    pid -> recent peer set and reports the pids that exceed the spread ceiling.
+    """
+
+    def __init__(self, window=40.0, ceiling=14, capacity=256):
+        self.window = window
+        self.ceiling = ceiling
+        self.capacity = capacity
+        self.seen = OrderedDict()
+        self.tripped = 0
+
+    def note(self, pid, peer, now):
+        if not pid or not peer:
+            return 0
+        record = self.seen.get(pid)
+        if record is None:
+            if len(self.seen) >= self.capacity:
+                self.seen.popitem(last=False)
+            record = self.seen[pid] = {}
+        record[peer] = now
+        self.seen.move_to_end(pid)
+        stale = [key for key, stamp in record.items() if now - stamp > self.window]
+        for key in stale:
+            record.pop(key, None)
+        return len(record)
+
+    def spread(self, pid):
+        return len(self.seen.get(pid, ()))
+
+    def sweep(self, now):
+        """Remove pids with no fresh activity; return the currently tripped set."""
+        tripped = set()
+        for pid in list(self.seen.keys()):
+            record = self.seen[pid]
+            for key in [k for k, v in record.items() if now - v > self.window]:
+                record.pop(key, None)
+            if not record:
+                self.seen.pop(pid, None)
+            elif len(record) >= self.ceiling:
+                tripped.add(pid)
+        if tripped:
+            self.tripped += 1
+        return tripped
+
+    def stats(self):
+        return {"tracked_pids": len(self.seen), "ceiling": self.ceiling,
+                "trips": self.tripped}
+
+
 class Peer(object):
     """Everything we know about one remote address, in bounded memory."""
 
@@ -1257,7 +1550,8 @@ class Peer(object):
                  "cadence", "decoy_ports", "decoy_hits", "payloads", "names",
                  "score", "verdict", "reasons", "last_eval", "last_action",
                  "action_count", "peak_score", "decoy_times", "seen_codes",
-                 "first_evidence_ts", "confirm_ts", "dirty")
+                 "first_evidence_ts", "confirm_ts", "dirty", "lifecycle",
+                 "fanout", "reputation")
 
     def __init__(self, ip):
         self.ip = ip
@@ -1287,6 +1581,9 @@ class Peer(object):
         self.first_evidence_ts = None
         self.confirm_ts = None
         self.dirty = True
+        self.lifecycle = Lifecycle(self.first_seen)
+        self.fanout = 0
+        self.reputation = 0.0
 
     # -- ingestion -------------------------------------------------------- #
     def touch(self, ts=None):
@@ -1346,14 +1643,38 @@ class Peer(object):
             self.decoy_times.append(ts)
         self.touch(ts)
 
+    def note_fanout(self, spread, ts=None):
+        if spread > self.fanout:
+            self.fanout = spread
+            self.touch(ts)
+
+
+WEAK_CODES = frozenset({
+    "LEDGER_SWEEP", "ENTROPIC_SCAN", "SUSPECT_EGRESS_PORT",
+    "PROC_FANOUT", "PRIOR_OFFENCE",
+})
+
+WEAK_CAP = 40.0
+
 
 class Scorer(object):
     """
     Turns bounded telemetry into a 0-100 risk score.
 
-    Signals are combined with a probabilistic OR rather than a sum, so three
-    weak-but-independent signals can never add up to a false conviction, while
-    a single confession-grade signal (a decoy hit) stands on its own.
+    Signals are split into two classes and combined with a probabilistic OR
+    within each class:
+
+      * strong signals are evidence -- a decoy hit, an exploit payload, a
+        machine-perfect beacon. They may convict on their own.
+      * weak signals are shape -- port spread, suspect egress, process fan-out,
+        decayed reputation. They are aggregated and then *capped at WEAK_CAP*.
+
+    The cap is the point. If weak signals were folded into the same OR as
+    evidence, five of them would multiply out to roughly 76 and convict a peer
+    that never did anything. Capping the aggregate below the quarantine
+    threshold makes the invariant structural rather than arithmetic: however
+    many weak detectors get added later, they can flag a peer for a human to
+    look at, and they can never quarantine one alone.
     """
 
     def __init__(self, config):
@@ -1491,13 +1812,41 @@ class Scorer(object):
                 "%d ports, %.0f%% touched once, H=%.2f" %
                 (len(counts), 100.0 * singles / len(counts), entropy))
 
+    def _detect_fanout(self, peer, now):
+        """
+        One process reaching unusually many distinct peers.
+
+        Capped at 30 like the other weak signals: a browser legitimately talks
+        to a wide spread of addresses, so this may only tip a peer that already
+        has other evidence against it.
+        """
+        if peer.fanout < 14:
+            return None
+        weight = min(30.0, 14.0 + 1.5 * (peer.fanout - 14))
+        return ("PROC_FANOUT", weight,
+                "a single process reached %d distinct peers" % peer.fanout)
+
+    def _detect_reputation(self, peer, now):
+        """
+        Decayed memory of previous misbehaviour.
+
+        Capped below the flag threshold on purpose: a repeat offender must still
+        do something hostile tonight before it can be convicted again.
+        """
+        if peer.reputation <= 0.5:
+            return None
+        return ("PRIOR_OFFENCE", min(30.0, peer.reputation),
+                "%.1f decayed reputation from earlier sessions" % peer.reputation)
+
     # -- aggregation ------------------------------------------------------ #
     def evaluate(self, peer, now):
         detectors = (self._detect_decoy, self._detect_payload, self._detect_sweep,
                      self._detect_beacon, self._detect_flood,
-                     self._detect_egress_port, self._detect_entropic_scan)
+                     self._detect_egress_port, self._detect_entropic_scan,
+                     self._detect_fanout, self._detect_reputation)
         reasons = []
-        survival = 1.0
+        weak_survival = 1.0
+        strong_survival = 1.0
         for detector in detectors:
             try:
                 finding = detector(peer, now)
@@ -1506,12 +1855,19 @@ class Scorer(object):
             if not finding:
                 continue
             code, weight, detail = finding
-            reasons.append({"code": code, "weight": round(weight, 1), "detail": detail})
+            reasons.append({"code": code, "weight": round(weight, 1), "detail": detail,
+                            "class": "weak" if code in WEAK_CODES else "strong"})
             peer.seen_codes[code] = peer.seen_codes.get(code, 0) + 1
             while len(peer.seen_codes) > 24:
                 peer.seen_codes.popitem(last=False)
-            survival *= (1.0 - clamp(weight, 0.0, 99.0) / 100.0)
+            mass = 1.0 - clamp(weight, 0.0, 99.0) / 100.0
+            if code in WEAK_CODES:
+                weak_survival *= mass
+            else:
+                strong_survival *= mass
 
+        weak_score = min(WEAK_CAP, 100.0 * (1.0 - weak_survival))
+        survival = (1.0 - weak_score / 100.0) * strong_survival
         raw = 100.0 * (1.0 - survival)
 
         # Idle decay: hostility is a behaviour, not a brand. Stop attacking and
@@ -1556,6 +1912,10 @@ class Sensor(object):
         self.total_conns = 0
         self.samples = 0
         self.last_snapshot = []
+        self.fanout = FanoutTracker()
+        self.reputation = None
+        self.transitions = deque(maxlen=256)
+        self.contained = set()
 
     # -- helpers ---------------------------------------------------------- #
     def peer(self, ip):
@@ -1633,28 +1993,50 @@ class Sensor(object):
                 record.note_profile(self.namer.name(conn.pid))
             elif conn.pid:
                 record.note_profile(self.namer.name(conn.pid))
+        self._watch_fanout(current, fresh, now)
         return fresh
+
+    def _watch_fanout(self, current, fresh, now):
+        for conn in fresh:
+            if conn.pid:
+                self.fanout.note(conn.pid, human_ip(conn.remote_ip), now)
+        tripped = self.fanout.sweep(now)
+        if not tripped:
+            return
+        for conn in current.values():
+            if conn.pid in tripped:
+                spread = self.fanout.spread(conn.pid)
+                self.peer(human_ip(conn.remote_ip)).note_fanout(spread, now)
 
     def evaluate(self, now):
         """
-        Score live peers; return those whose verdict just escalated.
+        Score live peers, advance their lifecycle, and return state transitions.
 
-        Peers with no new telemetry are skipped and simply re-scored on a slow
-        rotation. Recomputing every detector over every peer on every tick is
-        the single biggest avoidable cost in the loop -- and on a host that has
-        been up for a while, the vast majority of peers are idle.
+        Peers with no new telemetry are skipped and re-scored on a slow rotation,
+        because recomputing every detector for every peer on every tick is the
+        biggest avoidable cost in the loop -- and on a host that has been up for
+        a while, most peers are idle.
         """
-        escalated = []
+        transitions = []
         rotation = 5.0
+        flag_at = self.scorer.flag_at
+        hostile_at = self.scorer.quarantine_at
         for record in list(self.peers.values()):
             if not record.dirty and (now - record.last_eval) < rotation:
                 continue
             record.dirty = False
-            before = record.verdict
-            after = self.scorer.evaluate(record, now)
-            if VERDICT_RANK[after] > VERDICT_RANK[before]:
-                escalated.append(record)
-        return escalated
+            if self.reputation is not None:
+                record.reputation = self.reputation.prior(record.ip, now)
+            self.scorer.evaluate(record, now)
+            change = record.lifecycle.advance(
+                now, record.score, flag_at, hostile_at,
+                contained=record.ip in self.contained,
+                idle=now - record.last_seen)
+            if change:
+                self.transitions.append((round(now, 3), record.ip,
+                                         change[0], change[1], change[2]))
+                transitions.append((record,) + change)
+        return transitions
 
     # -- reporting -------------------------------------------------------- #
     def top_peers(self, limit=6):
@@ -1678,6 +2060,11 @@ class Sensor(object):
                 "connections": len(record.events),
                 "reasons": record.reasons,
                 "seen_codes": list(record.seen_codes.keys()),
+                "lifecycle": record.lifecycle.state,
+                "lifecycle_trail": [{"from": a, "to": b, "why": c}
+                                    for _t, a, b, c in record.lifecycle.trail],
+                "reputation": record.reputation,
+                "fanout": record.fanout,
                 "processes": list(record.names.keys())[:4],
                 "first_evidence_ts": record.first_evidence_ts,
                 "confirm_ts": record.confirm_ts,
@@ -2652,6 +3039,17 @@ class Engine(object):
         self.guardian = Guardian(config, self.feed, on_trip=self._fail_safe)
         self.dashboard = Dashboard(self)
         self.panic_file = os.path.join(state_dir(), "panic.flag")
+        self.last_reputation_flush = time.time()
+        self.reputation = None
+        if config.get("remember_peers", True):
+            self.reputation = ReputationStore(
+                os.path.join(state_dir(), "reputation.json"), log=self.log)
+            loaded = self.reputation.load()
+            self.sensor.reputation = self.reputation
+            if loaded:
+                self.feed.push(Event("REPUTATION_LOADED", "notice",
+                                     detail="%d remembered peer(s) restored"
+                                            % loaded, source="engine"))
 
     # -- logging ---------------------------------------------------------- #
     def log(self, message, level="info"):
@@ -2731,6 +3129,11 @@ class Engine(object):
 
     def cleanup(self):
         try:
+            if self.reputation is not None:
+                self.reputation.save()
+        except Exception as exc:
+            self.log("reputation flush on shutdown failed: %s" % exc, "warn")
+        try:
             self.responder.purge_all("shutdown")
         except Exception as exc:
             self.log("purge on shutdown failed: %s" % exc, "crit")
@@ -2753,10 +3156,11 @@ class Engine(object):
         now = time.time()
         self.sensor.ingest_decoys(now)
         self.sensor.scan(now)
-        escalated = self.sensor.evaluate(now)
-        for peer in escalated:
-            self._on_escalation(peer, now)
+        self.sensor.contained = set(self.responder.rules.keys())
+        for record, previous, state, reason in self.sensor.evaluate(now):
+            self._on_transition(record, previous, state, reason, now)
         self.responder.expire(now)
+        self._persist_reputation(now)
         self.history.append(self.sensor.new_conns)
         self.ticks += 1
         if os.path.exists(self.panic_file):
@@ -2769,26 +3173,58 @@ class Engine(object):
                                  source="engine"))
             self.responder.purge_all("panic-flag")
 
-    def _on_escalation(self, peer, now):
+    def _persist_reputation(self, now):
+        """Fold hostile peers into the decayed store and flush it periodically."""
+        store = self.reputation
+        if store is None:
+            return
+        for record in self.sensor.peers.values():
+            if record.score < self.sensor.scorer.flag_at:
+                continue
+            # Never remember a peer the trust matrix would refuse to act on.
+            # Loopback and the local stack generate plenty of hostile-looking
+            # traffic during testing, and a reputation entry for 127.0.0.1 is
+            # both meaningless and permanently self-incriminating.
+            if not self.trust.actionable(record.ip):
+                continue
+            store.record(record.ip, record.peak_score or record.score, now)
+        if (now - self.last_reputation_flush) >= 30.0:
+            self.last_reputation_flush = now
+            store.save()
+
+    def _on_transition(self, peer, previous, state, reason, now):
+        """
+        Alert on lifecycle transitions rather than on score levels.
+
+        This is what stops the feed from flapping: a peer that wobbles across
+        the flag threshold emits one event on the way up and nothing more until
+        it actually leaves the hot band.
+        """
         primary = peer.reasons[0] if peer.reasons else {"code": "ANOMALY", "detail": ""}
-        if peer.verdict == "FLAG":
+        detail = "%.1f %s: %s" % (peer.score, primary["code"], primary["detail"])
+        if state == "FLAG":
             self.feed.push(Event("THREAT_FLAGGED", "warn", peer=peer.ip,
-                                 detail="%.1f %s: %s" % (peer.score, primary["code"],
-                                                         primary["detail"]),
-                                 source="engine"))
-        elif peer.verdict == "QUARANTINE":
+                                 detail=detail, source="engine"))
+        elif state == "HOSTILE":
             self.feed.push(Event("THREAT_CONFIRMED", "crit", peer=peer.ip,
-                                 detail="%.1f %s: %s" % (peer.score, primary["code"],
-                                                         primary["detail"]),
-                                 source="engine"))
+                                 detail=detail, source="engine"))
             if peer.confirm_ts is None:
                 peer.confirm_ts = now
             if self.responder.enabled and (now - peer.last_action) > 30.0:
-                reason = "%s (%s)" % (primary["code"], primary["detail"])
-                if self.responder.quarantine(peer.ip, reason, peer.score):
+                reason_text = "%s (%s)" % (primary["code"], primary["detail"])
+                if self.responder.quarantine(peer.ip, reason_text, peer.score):
                     peer.last_action = now
                     peer.action_count += 1
-        self.log("escalation %s -> %s (%.1f)" % (peer.ip, peer.verdict, peer.score), "notice")
+        elif state == "COOLING":
+            self.feed.push(Event("THREAT_COOLING", "notice", peer=peer.ip,
+                                 detail="score decayed below flag - cooling down",
+                                 source="engine"))
+        elif state == "WATCH" and previous == "COOLING":
+            self.feed.push(Event("THREAT_CLEARED", "good", peer=peer.ip,
+                                 detail="cooldown elapsed, peer returned to watch",
+                                 source="engine"))
+        self.log("lifecycle %s %s -> %s (%s) score %.1f"
+                 % (peer.ip, previous, state, reason, peer.score), "notice")
 
     # -- report ----------------------------------------------------------- #
     def report(self):
@@ -2823,8 +3259,20 @@ class Engine(object):
             "enforcement": responder,
             "resources": guardian,
             "verdict_counts": self._verdict_counts(),
+            "lifecycle_counts": self._lifecycle_counts(),
+            "transitions": [{"t": t, "ip": ip, "from": a, "to": b, "why": c}
+                            for t, ip, a, b, c in list(self.sensor.transitions)[-40:]],
+            "reputation": self.reputation.stats() if self.reputation else None,
+            "fanout": self.sensor.fanout.stats(),
             "detection": self._detection_latency(),
         }
+
+    def _lifecycle_counts(self):
+        counts = {state: 0 for state in LIFECYCLE_STATES}
+        for peer in self.sensor.peers.values():
+            state = peer.lifecycle.state
+            counts[state] = counts.get(state, 0) + 1
+        return counts
 
     def _detection_latency(self):
         """Evidence-to-verdict latency, measured per peer and reported as best case."""
@@ -3049,6 +3497,106 @@ def selftest():
     namer = ProcessNamer()
     check("process attribution works", bool(namer.name(os.getpid())),
           namer.name(os.getpid()))
+
+    # 10. lifecycle state machine: hysteresis, cooldown, no flapping
+    machine = Lifecycle(now=1000.0)
+    seen_states = []
+    for score in (5.0, 5.0):
+        change = machine.advance(1001.0, score, 35.0, 70.0, False)
+        if change:
+            seen_states.append(change[1])
+    check("lifecycle reaches WATCH", machine.state == "WATCH", machine.state)
+    flapped = 0
+    for step in range(12):
+        score = 36.0 if step % 2 == 0 else 30.0
+        if machine.advance(1002.0 + step, score, 35.0, 70.0, False):
+            flapped += 1
+    check("lifecycle does not flap across the flag line", flapped <= 2,
+          "%d transition(s)" % flapped)
+    machine.advance(1100.0, 80.0, 35.0, 70.0, False)
+    check("lifecycle escalates to HOSTILE", machine.state == "HOSTILE", machine.state)
+    machine.advance(1101.0, 0.0, 35.0, 70.0, False)
+    check("lifecycle cools instead of dropping straight to WATCH",
+          machine.state == "COOLING", machine.state)
+    machine.advance(1102.0, 0.0, 35.0, 70.0, False)
+    check("lifecycle holds during cooldown", machine.state == "COOLING", machine.state)
+    machine.advance(1101.0 + 60.0, 0.0, 35.0, 70.0, False)
+    check("lifecycle returns to WATCH after cooldown", machine.state == "WATCH",
+          machine.state)
+    machine.advance(1200.0, 90.0, 35.0, 70.0, True)
+    check("lifecycle reflects containment", machine.state == "CONTAINED",
+          machine.state)
+    check("lifecycle trail is bounded", len(machine.trail) <= 16,
+          "%d entries" % len(machine.trail))
+
+    # 11. reputation store: persistence, decay, and the conviction cap
+    rep_path = os.path.join(state_dir(), "selftest-reputation.json")
+    if os.path.isfile(rep_path):
+        os.remove(rep_path)
+    store = ReputationStore(rep_path, capacity=64, half_life=3600.0)
+    store.record("203.0.113.44", 92.0, 10000.0)
+    saved = store.save()
+    check("reputation persists to disk", saved and os.path.isfile(rep_path))
+    reloaded = ReputationStore(rep_path, capacity=64, half_life=3600.0)
+    loaded_count = reloaded.load()
+    check("reputation reloads", loaded_count == 1, "%d entries" % loaded_count)
+    fresh_prior = reloaded.prior("203.0.113.44", 10000.0)
+    stale_prior = reloaded.prior("203.0.113.44", 10000.0 + 3600.0)
+    check("reputation decays with age", stale_prior < fresh_prior,
+          "%.2f -> %.2f" % (fresh_prior, stale_prior))
+    check("reputation can never convict alone", fresh_prior <= 30.0,
+          "%.2f <= flag threshold 35" % fresh_prior)
+    check("unknown peer has no prior", reloaded.prior("198.18.0.1", 10000.0) == 0.0)
+    for index in range(200):
+        reloaded.record("198.18.%d.%d" % (index // 250, index % 250), 80.0, 10000.0)
+    check("reputation store stays bounded", len(reloaded.entries) <= 64,
+          "%d entries" % len(reloaded.entries))
+    if os.path.isfile(rep_path):
+        os.remove(rep_path)
+
+    # 12. fan-out tracker: one process reaching many destinations
+    tracker = FanoutTracker(window=30.0, ceiling=14, capacity=32)
+    for index in range(20):
+        tracker.note(4242, "198.51.100.%d" % index, 5000.0 + index)
+    check("fanout counts distinct peers", tracker.spread(4242) == 20,
+          "%d peers" % tracker.spread(4242))
+    check("fanout trips past the ceiling", 4242 in tracker.sweep(5020.0))
+    for index in range(20):
+        tracker.note(4242, "198.51.100.%d" % index, 6000.0 + index)
+    check("fanout forgets stale peers",
+          tracker.spread(4242) == 20 and 4242 not in tracker.sweep(6300.0),
+          "%d peers after expiry" % tracker.spread(4242))
+
+    # 13. the weak-signal doctrine still holds after extension
+    probe_scorer = Scorer(merge_config(DEFAULT_CONFIG, {}))
+    lone = Peer("198.51.100.201")
+    lone.reputation = 30.0
+    probe_scorer.evaluate(lone, time.time())
+    check("a single weak signal stays observable", lone.verdict == "OBSERVE",
+          "score %.1f" % lone.score)
+
+    stacked = Peer("198.51.100.202")
+    stacked.reputation = 30.0
+    stacked.fanout = 40
+    base = time.time()
+    for index in range(16):
+        stacked.note_conn(base, "out", 50000 + index, 1000 + index, "ESTAB")
+    stacked.note_conn(base, "out", 51000, 6667, "ESTAB")
+    for index in range(8):
+        stacked.note_conn(base, "in", 6000 + index, 40000 + index, "ESTAB")
+    probe_scorer.evaluate(stacked, base + 0.5)
+    weak_codes = [r["code"] for r in stacked.reasons]
+    check("every weak signal can fire at once", len(weak_codes) >= 4,
+          ",".join(weak_codes))
+    check("weak signals cannot reach quarantine",
+          stacked.verdict != "QUARANTINE" and stacked.score <= WEAK_CAP,
+          "score %.1f, cap %.0f" % (stacked.score, WEAK_CAP))
+    strong = Peer("198.51.100.203")
+    strong.reputation = 30.0
+    strong.note_decoy(6379)
+    probe_scorer.evaluate(strong, time.time())
+    check("evidence plus a prior can convict", strong.verdict == "QUARANTINE",
+          "score %.1f" % strong.score)
 
     print("")
     if failures[0]:

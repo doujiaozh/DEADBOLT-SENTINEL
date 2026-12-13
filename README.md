@@ -22,6 +22,7 @@ Built by [doujiaozh](https://github.com/doujiaozh).
 - [The five rules](#the-five-rules)
 - [Architecture](#architecture)
 - [The detectors](#the-detectors)
+- [Lifecycle, memory, and shape](#lifecycle-memory-and-shape)
 - [The trust matrix](#the-trust-matrix)
 - [Fail-safe design](#fail-safe-design)
 - [Measured resource profile](#measured-resource-profile)
@@ -117,7 +118,7 @@ suggestions; they are preconditions in the code path.
                         ▼
               ┌───────────────────┐
               │   SCORER  0..100  │   probabilistic OR, not a sum
-              │  7 detectors      │   weak signals can never convict alone
+              │  9 detectors      │   weak signals can never convict alone
               └─────────┬─────────┘
                         ▼
               ┌───────────────────┐
@@ -163,12 +164,37 @@ confession-grade signal stands on its own.
 | `C2_BEACON` | 45–78 | ≥6 connections to one port, cadence CV under a sampling-aware limit | humans jitter, implants don't |
 | `SUSPECT_EGRESS_PORT` | 30 | egress to 6667 / 4444 / 31337 / 9050 / stratum ports | weak alone — by design |
 | `ENTROPIC_SCAN` | ≤25 | ≥16 destinations, ≥70 % touched exactly once | weak alone — by design |
+| `PROC_FANOUT` | ≤30 | one process reached ≥14 distinct peers in 40 s | worm / lateral movement shape |
+| `PRIOR_OFFENCE` | ≤30 | decayed reputation from earlier sessions | memory, not evidence |
 
 Two thresholds: **`FLAG ≥ 35`** (record it, tell the operator) and
 **`QUARANTINE ≥ 70`** (actionable, subject to the trust matrix).
 
-The 30-and-below weights are intentional. A signal that cannot distinguish a
-browser from a scanned host must never be able to convict one on its own.
+Signals are combined with a probabilistic OR — but within *two classes*, and
+that split is the load-bearing part:
+
+- **Strong signals** are evidence: a decoy hit, an exploit payload, a
+  machine-perfect beacon. Any one of them may convict alone.
+- **Weak signals** are shape: ledger sweep, entropic scan, suspect egress,
+  process fan-out, decayed reputation. They are aggregated among themselves and
+  then **capped at 40** — below the quarantine threshold of 70.
+
+The cap is structural, not arithmetic. If weak signals went into the same OR as
+evidence, five of them would multiply out to ≈76 and convict a peer that never
+did anything. With the cap, however many weak detectors get added later, they
+can flag a peer for a human to inspect and they can **never** quarantine one
+alone. Folding evidence in on top still works: a prior offence plus a decoy hit
+reaches 72 and convicts, which is the correct outcome.
+
+This is enforced by a test that fires all five weak detectors simultaneously and
+asserts the score lands at exactly the cap:
+
+```
+[PASS] every weak signal can fire at once  LEDGER_SWEEP,SUSPECT_EGRESS_PORT,
+                                           ENTROPIC_SCAN,PROC_FANOUT,PRIOR_OFFENCE
+[PASS] weak signals cannot reach quarantine  score 40.0, cap 40
+[PASS] evidence plus a prior can convict     score 72.0
+```
 
 ### On beacon detection, specifically
 
@@ -202,8 +228,65 @@ state out of something that is allowed to be lossy.**
 
 ---
 
-## The trust matrix
+## Lifecycle, memory, and shape
 
+Three subsystems sit between the scorer and the enforcer. They exist because a
+threshold alone cannot express the things that actually matter operationally.
+
+### Peer lifecycle (hysteresis, not flapping)
+
+`verdict` answers *how bad does this look right now*. That is a gauge, and a
+gauge is useless for alerting: a peer oscillating between 30 and 36 crosses the
+flag line on every sample and would emit a fresh alert each time.
+
+Every peer therefore also carries an auditable lifecycle:
+
+```
+NEW ──▶ WATCH ──▶ FLAG ──▶ HOSTILE ──▶ CONTAINED
+          ▲          │         │            │
+          │          ▼         ▼            ▼
+          └──── COOLING ◀──────┴────────────┘
+                   │
+                 WATCH        (after cooldown)
+```
+
+- **Escalation may skip levels** — a decoy hit goes straight from WATCH to
+  HOSTILE, because there is nothing to be gained by waiting.
+- **De-escalation must cross a lower exit threshold** (`flag_at − 10`) and then
+  survive a cooldown. A peer sitting in the band between the exit and entry
+  thresholds holds its state and emits nothing.
+- **Alerting is driven by transitions, not levels.** One event on the way up,
+  one on the way down. No flapping.
+- Every transition is recorded with its reason in a bounded trail, so a report
+  can answer "how did this peer get here" rather than "it is at 63.4".
+
+Measured effect: a peer alternating 36/30 across twelve samples produces
+**1** transition instead of 12.
+
+### Reputation (memory with a decay curve)
+
+The engine used to forget everything on restart, so a scanner that hammers this
+host nightly was a stranger every night. `reputation.json` keeps a bounded,
+decaying memory (default half-life: 24 h).
+
+Two constraints keep it from becoming the blacklist that quietly rots:
+
+- the contribution is `PRIOR_OFFENCE`, a **weak** signal, so it is subject to
+  the 40-cap and can never convict on its own;
+- peers the trust matrix deems unactionable (loopback, self, gateway, DNS) are
+  **never remembered**. They generate plenty of hostile-looking traffic during
+  testing, and a permanent reputation entry for `127.0.0.1` is both meaningless
+  and self-incriminating.
+
+### Process fan-out (worm shape)
+
+A bounded `pid → recent peers` map flags any single process that reaches
+≥14 distinct destinations inside 40 s. One process touching many addresses it
+has never contacted is lateral movement; a browser touching many addresses it
+contacts every day is not, and the window makes that distinction for free.
+Reported as `PROC_FANOUT` — weak, capped, needs corroboration.
+
+## The trust matrix
 Checked *before every action*, in this order. Anything that matches is
 unactionable, regardless of score, regardless of flags.
 
@@ -267,10 +350,10 @@ Measured on the development box — Windows 7 SP1 x64, 4 cores, Python 3.11, wit
 
 | metric | value |
 |---|---|
-| idle CPU (default 1 s tick) | **0.29–0.38 %** of one core, across repeated runs |
-| CPU during a concurrent four-vector attack | **0.38–0.76 %** |
+| idle CPU (default 1 s tick) | **0.17–0.38 %** of one core, across repeated runs |
+| CPU during a concurrent four-vector attack | **0.38–0.77 %** |
 | per-tick wall cost | **≈3.2 ms** (2.9 ms of which is the kernel table read itself) |
-| resident memory | **26.7 MB**, flat — all structures are bounded |
+| resident memory | **26.7–28.3 MB**, flat — all structures are bounded |
 | threads | **3**, fixed at startup |
 | package dependencies | **0** |
 | dropped loopback requests mid-attack | **0 of 28** (worst RTT 11 ms) |

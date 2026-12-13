@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# runtime state and per-run artefacts
+tests/.tmp/
+tests/stills/
+*.log
+
+# video intermediates (finals are committed)
+trailer/.video_only.mp4
+trailer/.smoke.mp4
+trailer/stills/
+
+# local state directory, if it lands inside the tree
+.deadbolt/

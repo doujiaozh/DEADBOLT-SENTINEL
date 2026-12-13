@@ -1,0 +1,16 @@
+{
+  "_comment": "Live figures rendered into the trailer. Produced by tests/redteam_harness.py --emit-metrics. Placeholders are replaced by measured values.",
+  "product": "DEADBOLT SENTINEL",
+  "repo": "github.com/doujiaozh/DEADBOLT-SENTINEL",
+  "tagline": "FAILS SAFE. NEVER FAILS SILENT.",
+  "probes_per_min": "627",
+  "detections": 4,
+  "cpu_pct": "0.3",
+  "rss_mb": "27",
+  "integrity_pct": "100",
+  "quarantine_ms": "454",
+  "platforms": "WINDOWS / LINUX / MACOS",
+  "deps": "ZERO DEPENDENCIES",
+  "measured_at": "2026-12-13T14:42:46",
+  "cpu_under_attack_pct": "0.8"
+}

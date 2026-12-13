@@ -1,0 +1,14 @@
+# Normalise text to LF in the repository; this is a cross-platform tool and a
+# CRLF-mangled Python file is a genuine bug, not a cosmetic annoyance.
+* text=auto
+
+*.py      text eol=lf
+*.md      text eol=lf
+*.json    text eol=lf
+*.sh      text eol=lf
+*.txt     text eol=lf
+
+*.mp4     binary
+*.png     binary
+*.wav     binary
+*.jpg     binary

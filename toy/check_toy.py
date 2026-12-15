@@ -55,6 +55,20 @@ except Exception as exc:
 if re.search(r"document\.write\s*\(", combined):
     problems.append("document.write found")
 
+# Layout safety nets, so the mobile overlapping-chrome bugs cannot regress:
+# the stage has to be able to scroll, and the safe-area vars have to carry
+# conservative defaults that apply before (or without) the SDK.
+if not re.search(r"#stage\{[^}]*overflow-y:auto", src):
+    problems.append("#stage is not vertically scrollable")
+if not re.search(r"--sat:56px", src):
+    problems.append("no conservative --sat default for the no-SDK case")
+if not re.search(r"--sab:36px", src):
+    problems.append("no conservative --sab default for the no-SDK case")
+if not re.search(r"\.overlay\{[^}]*var\(--sab", src):
+    problems.append(".overlay does not carry the bottom safe-area margin")
+if not re.search(r"padding-top:var\(--sat", src):
+    problems.append("#stage does not use the top safe-area var")
+
 while_loops = re.findall(r"while\s*\(", combined)
 print("while() loops       : %d" % len(while_loops))
 

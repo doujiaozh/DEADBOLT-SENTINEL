@@ -11,6 +11,13 @@
   --void:#05070A; --panel:#0A0F14; --bone:#E8F1F5; --steel:#5A6B75; --dim:#2E3B44;
   --cyan:#00F0FF; --alert:#FF2D55; --amber:#FFB300; --lime:#39FF88; --violet:#9B7BFF;
   --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono","Courier New",monospace;
+  /* Conservative safe-area floors. Used before the SDK resolves its first
+     container state, in a plain browser preview with no SDK at all, and any
+     time the platform reports 0 (layout not settled yet). 56px keeps the
+     wordmark clear of the top capsule; 36px keeps the action buttons off the
+     bottom interaction bar. applyContainerState() overrides these with
+     safeArea + margin once real numbers arrive. */
+  --sat:56px; --sab:36px; --sal:0px; --sar:0px;
 }
 *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{height:100%;background:var(--void);overflow:hidden}
@@ -26,8 +33,10 @@ body{
 #stage{
   position:fixed;inset:0;
   display:flex;flex-direction:column;
-  padding-top:var(--sat,0px);padding-bottom:var(--sab,0px);
+  padding-top:var(--sat,56px);padding-bottom:var(--sab,36px);
   padding-left:var(--sal,0px);padding-right:var(--sar,0px);
+  overflow-y:auto;overflow-x:hidden;
+  -webkit-overflow-scrolling:touch;
   background:
     radial-gradient(120% 80% at 50% 0%,rgba(0,240,255,.06),transparent 60%),
     radial-gradient(100% 70% at 50% 100%,rgba(255,45,85,.05),transparent 60%),
@@ -51,7 +60,7 @@ body{
 #integrity{display:flex;gap:3px;align-items:center}
 .pip{width:7px;height:14px;background:var(--lime);box-shadow:0 0 6px rgba(57,255,136,.5)}
 .pip.dead{background:var(--dim);box-shadow:none}
-#scopeWrap{position:relative;flex:1 1 auto;min-height:0;overflow:hidden}
+#scopeWrap{position:relative;flex:1 1 auto;min-height:240px;overflow:hidden}
 #scope{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none}
 #waveBanner{
   position:absolute;left:0;right:0;top:38%;text-align:center;pointer-events:none;
@@ -136,8 +145,10 @@ body{
 #toast.err{border-left-color:var(--alert)}
 .overlay{
   position:fixed;inset:0;display:none;flex-direction:column;
-  padding:calc(var(--sat,0px) + 18px) 20px calc(var(--sab,0px) + 18px);
-  background:rgba(4,6,9,.965);z-index:80;overflow-y:auto;
+  padding:calc(var(--sat,56px) + 20px) 20px calc(var(--sab,36px) + 26px);
+  background:rgba(4,6,9,.965);z-index:80;
+  overflow-y:auto;overflow-x:hidden;
+  -webkit-overflow-scrolling:touch;
 }
 .overlay.on{display:flex}
 .overlay h1{font-size:26px;letter-spacing:.14em;font-weight:700;line-height:1.15;margin-bottom:4px}
@@ -149,7 +160,7 @@ body{
   font-family:var(--mono);font-size:10px;letter-spacing:.06em;
 }
 .overlay .cta{
-  margin-top:auto;padding-top:18px;display:flex;flex-direction:column;gap:8px;
+  margin-top:auto;padding-top:18px;padding-bottom:6px;display:flex;flex-direction:column;gap:8px;
 }
 .big{
   appearance:none;border:1px solid var(--cyan);background:rgba(0,240,255,.08);color:var(--cyan);
@@ -1521,16 +1532,43 @@ function supportToy(api) {
   }
 }
 
+var SAFE_DEFAULTS = { top: 46, bottom: 24 };
+var SAFE_EXTRA = { top: 10, bottom: 12 };
+
+function setSafeVar(name, value) {
+  var targets = [];
+  try { if (document.documentElement) targets.push(document.documentElement); } catch (e) {}
+  try { if (document.body) targets.push(document.body); } catch (e) {}
+  try { if (document.body && document.body.parentNode) targets.push(document.body.parentNode); } catch (e) {}
+  for (var i = 0; i < targets.length; i++) {
+    try { targets[i].style.setProperty(name, value); } catch (e) {}
+  }
+}
+
 function applyContainerState(state) {
   var sa = (state && state.safeArea) || {};
   var num = function (v) { var n = Number(v); return isFinite(n) && n > 0 ? Math.round(n) : 0; };
-  var top = num(sa.top), bottom = num(sa.bottom), left = num(sa.left), right = num(sa.right);
-  var root = document.documentElement;
-  root.style.setProperty("--sat", top + "px");
-  root.style.setProperty("--sab", bottom + "px");
-  root.style.setProperty("--sal", left + "px");
-  root.style.setProperty("--sar", right + "px");
-  Toy.safe = { top: top, bottom: bottom, left: left, right: right };
+
+  // A platform safe area can legitimately be 0 on the very first screen (its
+  // layout has not settled), and a plain browser preview has no SDK at all.
+  // Either way the wordmark must not land under the capsule, so a conservative
+  // floor is substituted and the extra margin is added on top of whatever real
+  // number the platform reports.
+  var rawTop = num(sa.top), rawBottom = num(sa.bottom);
+  var top = rawTop > 0 ? rawTop : SAFE_DEFAULTS.top;
+  var bottom = rawBottom > 0 ? rawBottom : SAFE_DEFAULTS.bottom;
+  var left = num(sa.left), right = num(sa.right);
+
+  var sat = top + SAFE_EXTRA.top;
+  var sab = bottom + SAFE_EXTRA.bottom;
+
+  setSafeVar("--sat", sat + "px");
+  setSafeVar("--sab", sab + "px");
+  setSafeVar("--sal", left + "px");
+  setSafeVar("--sar", right + "px");
+  Toy.safe = { top: sat, bottom: sab, left: left, right: right,
+               rawTop: rawTop, rawBottom: rawBottom };
+
   requestAnimationFrame(function () { resizeScope(); });
 }
 
@@ -2087,6 +2125,7 @@ function frame(ts) {
 
 function boot() {
   buildPips();
+  applyContainerState(null);
   resizeScope();
   bindUI();
   var local = localStorageGet();

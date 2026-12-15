@@ -229,7 +229,18 @@ function runStandalone() {
   const Game = ctx.Game;
   check("boot produced a game state", !!Game && Array.isArray(Game.threats));
   check("standalone mode recorded", ctx.Toy.inToy === false, "inToy=" + ctx.Toy.inToy);
-  check("safe area defaults to zero", ctx.Toy.safe.top === 0);
+
+  const rootEl = sandbox.document.documentElement;
+  check("conservative default padding with no SDK",
+        ctx.Toy.safe.top === 56 && ctx.Toy.safe.bottom === 36,
+        "top=" + ctx.Toy.safe.top + " bottom=" + ctx.Toy.safe.bottom);
+  check("default padding reaches the root as CSS vars",
+        rootEl.style.getPropertyValue("--sat") === "56px" &&
+        rootEl.style.getPropertyValue("--sab") === "36px",
+        "--sat=" + rootEl.style.getPropertyValue("--sat") + " --sab=" + rootEl.style.getPropertyValue("--sab"));
+  check("padding also written to body (multi-target)",
+        sandbox.document.body.style.getPropertyValue("--sat") === "56px",
+        "--sat=" + sandbox.document.body.style.getPropertyValue("--sat"));
 
   ctx.startGame();
   check("game is running", Game.running === true);
@@ -365,14 +376,23 @@ function runWithSdk() {
   return new Promise((resolve) => {
     setTimeout(() => {
       check("detected the Toy container", ctx.Toy.inToy === true);
-      check("safe-area top applied to the stage", pad("--sat") === "44px", "--sat=" + pad("--sat"));
-      check("safe-area bottom applied to the stage", pad("--sab") === "34px", "--sab=" + pad("--sab"));
+      check("safe-area top + margin applied to the stage", pad("--sat") === "54px", "--sat=" + pad("--sat"));
+      check("safe-area bottom + margin applied to the stage", pad("--sab") === "46px", "--sab=" + pad("--sab"));
       check("safe-area left/right applied", pad("--sal") === "5px" && pad("--sar") === "6px",
             "--sal=" + pad("--sal") + " --sar=" + pad("--sar"));
       check("onContainerChange subscribed", typeof trace.containerCb === "function");
 
+      // The reported bug: the platform reports top:0 on an unsettled first
+      // screen, which used to produce zero padding and put the wordmark under
+      // the capsule. It must fall back to the conservative floor.
       trace.containerCb({ safeArea: { top: 0, right: 0, bottom: 20, left: 0 } });
-      check("container change re-applies padding", pad("--sab") === "20px", "--sab=" + pad("--sab"));
+      check("a zero top falls back to the conservative floor", pad("--sat") === "56px",
+            "--sat=" + pad("--sat"));
+      check("container change re-applies the bottom margin", pad("--sab") === "32px",
+            "--sab=" + pad("--sab"));
+      check("both browsers targets updated on change",
+            sandbox.document.documentElement.style.getPropertyValue("--sab") === "32px" &&
+            sandbox.document.body.style.getPropertyValue("--sab") === "32px");
 
       check("cloud read once with the known keys", trace.cloudReads.length === 1 && trace.cloudReads[0].length === 4,
             JSON.stringify(trace.cloudReads[0] || []));

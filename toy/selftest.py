@@ -23,6 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(HERE, "build")
 ZIP_PATH = os.path.join(HERE, "deadbolt-toy.zip")
 COVER = os.path.join(HERE, "cover_1200x900.png")
+ICON = os.path.join(HERE, "icon_500x500.png")
 ENTRY = "index.html"
 
 ALLOWED_EXT = {
@@ -264,6 +265,21 @@ def main():
             fail("cover is not a 4:3 image at least 1200px wide")
     else:
         fail("cover_1200x900.png missing")
+
+    if os.path.isfile(ICON):
+        from PIL import Image
+        icon = Image.open(ICON)
+        ibytes = os.path.getsize(ICON)
+        square = icon.size[0] == icon.size[1] == 500
+        notes.append("icon             : %dx%d (%.3f ratio) %.1f KB"
+                     % (icon.size[0], icon.size[1], icon.size[0] / float(icon.size[1]),
+                        ibytes / 1024.0))
+        if not square:
+            fail("icon is not 500x500 square")
+        if ibytes > 512 * 1024:
+            fail("icon is %.0f KB - too heavy for a list thumbnil" % (ibytes / 1024.0))
+    else:
+        fail("icon_500x500.png missing")
 
     shutil.rmtree(extract_dir, ignore_errors=True)
     return report()

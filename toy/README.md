@@ -73,6 +73,7 @@ platform SDK itself.
 
 ```bash
 python make_cover.py        # regenerate cover_1200x900.png (procedural, PIL)
+python make_icon.py         # regenerate icon_500x500.png (1:1 mark, 2x supersampled)
 python check_toy.py         # HTML/JS static checks + node --check on inline JS
 node   headless_test.js     # 40 runtime assertions: DOM/canvas/WebAudio harness
 python selftest.py          # build zip, validate packaging, serve over HTTP

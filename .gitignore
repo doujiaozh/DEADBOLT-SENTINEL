@@ -15,3 +15,8 @@ trailer/stills/
 
 # local state directory, if it lands inside the tree
 .deadbolt/
+
+# toy build artefacts (the zip and cover are deliverables and stay tracked)
+toy/build/
+toy/.selftest/
+toy/selftest-*.txt

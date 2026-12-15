@@ -52,6 +52,19 @@ def fail(msg):
     problems.append(msg)
 
 
+def stage_build():
+    """Assemble the dist from source. The gate must not depend on leftover state."""
+    source = os.path.join(HERE, ENTRY)
+    if not os.path.isfile(source):
+        fail("source %s missing" % ENTRY)
+        return False
+    if os.path.isdir(BUILD):
+        shutil.rmtree(BUILD)
+    os.makedirs(BUILD)
+    shutil.copy2(source, os.path.join(BUILD, ENTRY))
+    return True
+
+
 def build_zip():
     if not os.path.isfile(os.path.join(BUILD, ENTRY)):
         fail("build/%s missing - run the build step first" % ENTRY)
@@ -213,6 +226,9 @@ def serve_and_fetch(extract_dir, entry_name, refs, local):
 
 
 def main():
+    print("=== staging build ===")
+    if not stage_build():
+        return report()
     print("=== building package ===")
     entries = build_zip()
     if entries is False:
